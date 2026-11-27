@@ -1,2 +1,12 @@
-idf_component_register(SRCS "hx711_driver.c"
-                    INCLUDE_DIRS ".")
+idf_component_register(
+    SRCS
+        "main.c"
+        "Src/hx711.c"
+
+    INCLUDE_DIRS
+        "."
+        "${CMAKE_CURRENT_LIST_DIR}/Inc"
+
+    PRIV_REQUIRES
+        driver
+)
