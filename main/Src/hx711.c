@@ -1,5 +1,6 @@
 #include "hx711.h"
-#define SAMPLE_RATE 50
+#define SAMPLE_COUNT 50
+#define DISCARD_SAMPLE_COUNT  5
 static esp_err_t hx711_gpio_init();
 
 static esp_err_t hx711_spi_bus_init();
@@ -11,10 +12,12 @@ esp_err_t hx711_wait_ready(uint32_t timeout_ms);
 static esp_err_t hx711_spi_read(uint8_t *data);
 
 static int32_t hx711_sign_extend(uint32_t raw_data);
+static esp_err_t hx711_read_average(double *average);
 
 static uint8_t d_data_pin = 0;
 static uint8_t serial_clock = 0;
-static float tare_offset = 0;
+static double tare_offset = 0;
+static double calibration_factor = 0.0;
 
 
 static spi_device_handle_t spi_handle = {0};
@@ -117,20 +120,154 @@ esp_err_t hx711_wait_ready(uint32_t timeout_ms)
 
 esp_err_t hx711_tare(void)
 {
-    int32_t raw_value = 0;
-    int64_t sum = 0;
+    double average = 0.0;
 
-    for (int i = 0; i < SAMPLE_RATE; i++)
+    ESP_RETURN_ON_ERROR(
+        hx711_read_average(&average),
+        "HX711", "Tare averaging failed");
+
+    tare_offset = average;
+
+    ESP_LOGI("HX711", "Tare offset: %.2f",
+             tare_offset);
+
+    return ESP_OK;
+}
+
+esp_err_t hx711_save_calibration(void)
+{
+    nvs_handle_t handle;
+
+    esp_err_t ret = nvs_open("hx711",
+                             NVS_READWRITE,
+                             &handle);
+
+    if (ret != ESP_OK)
     {
-        ESP_RETURN_ON_ERROR(hx711_read_raw(&raw_value),
-                            "HX711", "Tare read failed");
-
-        sum += raw_value;
+        return ret;
     }
 
-    tare_offset = (float)sum / SAMPLE_RATE;
+    ret = nvs_set_blob(handle,
+                       "cal_factor",
+                       &calibration_factor,
+                       sizeof(calibration_factor));
 
-    ESP_LOGI("HX711", "Tare offset: %.2f", tare_offset);
+    if (ret == ESP_OK)
+    {
+        ret = nvs_commit(handle);
+    }
+
+    nvs_close(handle);
+
+    if (ret == ESP_OK)
+    {
+        ESP_LOGI("HX711",
+                 "Calibration factor saved: %.6f",
+                 calibration_factor);
+    }
+
+    return ret;
+}
+
+esp_err_t hx711_load_calibration(void)
+{
+    nvs_handle_t handle;
+
+    esp_err_t ret = nvs_open("hx711",
+                             NVS_READONLY,
+                             &handle);
+
+    if (ret != ESP_OK)
+    {
+        return ret;
+    }
+
+    double factor = 0.0;
+    size_t size = sizeof(factor);
+
+    ret = nvs_get_blob(handle,
+                       "cal_factor",
+                       &factor,
+                       &size);
+
+    nvs_close(handle);
+
+    if (ret != ESP_OK)
+    {
+        return ret;
+    }
+
+    if (size != sizeof(factor) ||
+        !isfinite(factor) ||
+        factor == 0.0)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    calibration_factor = factor;
+
+    ESP_LOGI("HX711",
+             "Calibration factor loaded: %.6f",
+             calibration_factor);
+
+    return ESP_OK;
+}
+
+
+esp_err_t hx711_calibrate(double known_weight_g)
+{
+    ESP_RETURN_ON_FALSE(
+        isfinite(known_weight_g) && known_weight_g > 0.0,
+        ESP_ERR_INVALID_ARG,
+        "HX711", "Invalid calibration weight");
+
+    double loaded_average = 0.0;
+
+    ESP_RETURN_ON_ERROR(
+        hx711_read_average(&loaded_average),
+        "HX711", "Calibration averaging failed");
+
+    double factor =
+        (loaded_average - tare_offset) / known_weight_g;
+
+    ESP_RETURN_ON_FALSE(
+        isfinite(factor) && factor != 0.0,
+        ESP_ERR_INVALID_STATE,
+        "HX711", "Invalid calibration factor");
+
+    calibration_factor = factor;
+
+    ESP_LOGI("HX711", "Tare offset: %.2f",
+             tare_offset);
+
+    ESP_LOGI("HX711", "Loaded ADC Average: %.2f",
+             loaded_average);
+
+    ESP_LOGI("HX711", "Known Weight: %.2f g",
+             known_weight_g);
+
+    ESP_LOGI("HX711", "Calibration Factor: %.6f",
+             calibration_factor);
+
+    return ESP_OK;
+}
+
+esp_err_t hx711_convert_to_grams(int32_t raw_value,
+                               double *weight_g)
+{
+    ESP_RETURN_ON_FALSE(
+        weight_g != NULL,
+        ESP_ERR_INVALID_ARG,
+        "HX711", "Invalid output pointer");
+
+    ESP_RETURN_ON_FALSE(
+        isfinite(calibration_factor) &&
+        calibration_factor != 0.0,
+        ESP_ERR_INVALID_STATE,
+        "HX711", "Calibration not performed");
+
+    *weight_g = ((double)raw_value - tare_offset)
+                / calibration_factor;
 
     return ESP_OK;
 }
@@ -256,4 +393,37 @@ static int32_t hx711_sign_extend(uint32_t raw_data)
     }
 
     return (int32_t)raw_data;
+}
+
+static esp_err_t hx711_read_average(double *average)
+{
+    ESP_RETURN_ON_FALSE(
+        average != NULL,
+        ESP_ERR_INVALID_ARG,
+        "HX711", "Invalid average pointer");
+
+    int32_t raw_value = 0;
+    int64_t sum = 0;
+
+    /* Discard initial samples */
+    for (int i = 0; i < DISCARD_SAMPLE_COUNT; i++)
+    {
+        ESP_RETURN_ON_ERROR(
+            hx711_read_raw(&raw_value),
+            "HX711", "Discard sample read failed");
+    }
+
+    /* Collect samples for averaging */
+    for (int i = 0; i < SAMPLE_COUNT; i++)
+    {
+        ESP_RETURN_ON_ERROR(
+            hx711_read_raw(&raw_value),
+            "HX711", "ADC sample read failed");
+
+        sum += raw_value;
+    }
+
+    *average = (double)sum / SAMPLE_COUNT;
+
+    return ESP_OK;
 }

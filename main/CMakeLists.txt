@@ -8,5 +8,5 @@ idf_component_register(
         "${CMAKE_CURRENT_LIST_DIR}/Inc"
 
     PRIV_REQUIRES
-        driver esp_timer
+        driver esp_timer nvs_flash
 )
